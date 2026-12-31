@@ -136,6 +136,11 @@ use `kv_role=kv_producer` on P and `kv_role=kv_consumer` on D. Choose a differen
 `kv_port` for each server. V2 discovers the peer topology automatically, so the
 default Pull example omits `kv_connector_extra_config`.
 
+In Pull mode, P fails to start if its scheduler cannot bind the ZMQ control port.
+This port is offset from `kv_port` by the worker port range. If you see
+`Address already in use`, free the port shown in the error or choose a
+`kv_port` with a free port range.
+
 ### 5.1 Timeouts and KV Leases
 
 In Pull mode, D sends heartbeats to renew the KV lease on P. To change the

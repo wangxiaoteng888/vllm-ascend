@@ -19,10 +19,13 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.request import Request, RequestStatus
+from zmq.constants import EADDRINUSE, SocketType
+from zmq.error import ZMQError
+from zmq.sugar.context import Context
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_scheduler, pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
@@ -1148,7 +1151,7 @@ def test_set_worker_metadata_starts_only_one_producer_sending_thread(
     created: list[MagicMock] = []
 
     def make_fake_thread(*args, **_kwargs):
-        fake = MagicMock()
+        fake = MagicMock(error=None)
         ready_event = args[-1]
         fake.start.side_effect = ready_event.set
         fake.is_alive.return_value = True
@@ -1169,6 +1172,23 @@ def test_set_worker_metadata_starts_only_one_producer_sending_thread(
     thread_cls.assert_called_once()
     assert thread_cls.call_args.args[-2] is True
     created[0].start.assert_called_once_with()
+
+
+def test_producer_startup_fails_on_occupied_zmq_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.kv_transfer_config = SimpleNamespace(is_kv_producer=True)
+    scheduler.side_channel_host = "127.0.0.1"
+    scheduler.tp_size = scheduler.pp_size = 1
+    # A failed thread can still be alive while logging the bind error.
+    monkeypatch.setattr(MooncakeSchedulerSendingThread, "is_alive", lambda self: True)
+    with Context.instance().socket(SocketType.ROUTER) as occupied:
+        scheduler.side_channel_port = occupied.bind_to_random_port("tcp://127.0.0.1")
+        with pytest.raises(RuntimeError, match=str(scheduler.side_channel_port)) as exc:
+            scheduler.set_xfer_handshake_metadata_from_workers({0: make_transfer_metadata()})
+
+    assert isinstance(exc.value.__cause__, ZMQError)
+    assert exc.value.__cause__.errno == EADDRINUSE
+    assert scheduler._sending_thread is None
 
 
 def test_set_worker_metadata_is_ignored_on_consumer() -> None:
@@ -1358,7 +1378,7 @@ def test_sending_thread_shutdown_exits_receive_loop(monkeypatch: pytest.MonkeyPa
     socket = MagicMock()
     context = MagicMock()
     context.__enter__.return_value = socket
-    monkeypatch.setattr(pull_scheduler, "zmq_ctx", MagicMock(return_value=context))
+    monkeypatch.setattr(base_scheduler, "zmq_ctx", MagicMock(return_value=context))
 
     def recv():
         thread.stop_event.wait(timeout=5)
@@ -2197,6 +2217,7 @@ def test_producer_passes_lease_duration_to_control_thread(monkeypatch) -> None:
     scheduler.kv_transfer_config = SimpleNamespace(is_kv_producer=True)
     scheduler.tp_size = scheduler.pp_size = 1
     factory = MagicMock()
+    factory.return_value.error = None
     factory.return_value.start.side_effect = lambda: factory.call_args.args[9].set()
     monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerSendingThread", factory)
     scheduler.set_xfer_handshake_metadata_from_workers({0: make_transfer_metadata()})
