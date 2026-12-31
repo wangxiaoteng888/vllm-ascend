@@ -1,0 +1,7 @@
+pr: 7
+entries:
+  - category: bugfix
+    text: >-
+      MooncakeConnectorV2 in Pull mode now fails prefill startup when the ZMQ
+      control port is already in use. Free the reported port or choose a
+      different `kv_port` range.

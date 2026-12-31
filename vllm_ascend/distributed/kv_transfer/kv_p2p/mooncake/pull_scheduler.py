@@ -40,7 +40,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
     ensure_zmq_send,
-    zmq_ctx,
 )
 
 if TYPE_CHECKING:
@@ -151,20 +150,8 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         while not self.finished_requests.empty():
             self.finished_requests.get_nowait()
 
-    def run(self) -> None:
-        path = make_zmq_path("tcp", self.host, self.port)
-        try:
-            logger.info("Mooncake scheduler sending thread listening on %s", path)
-            with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore[attr-defined]
-                sock.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
-                sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
-                self.ready_event.set()
-                self._run_busy_loop(sock)
-        except Exception:
-            self.ready_event.set()
-            logger.exception("Mooncake scheduler sending thread failed on %s", path)
-
     def _run_busy_loop(self, sock: Any) -> None:
+        logger.info("Mooncake scheduler sending thread listening on %s", self.address)
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             if logger.isEnabledFor(logging.DEBUG):
@@ -509,7 +496,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             return
 
         ready_event = threading.Event()
-        self._sending_thread = MooncakeSchedulerSendingThread(
+        thread = MooncakeSchedulerSendingThread(
             self.side_channel_host,
             self.side_channel_port,
             self.engine_id,
@@ -522,11 +509,17 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             ready_event,
             kv_lease_duration=self._kv_lease_duration,
         )
-        self._sending_thread.start()
+        thread.start()
         if not ready_event.wait(timeout=10):
+            thread.stop_event.set()
             raise RuntimeError("Timed out starting Mooncake scheduler sending thread")
-        if not self._sending_thread.is_alive():
+        if thread.error is not None:
+            raise RuntimeError(
+                f"Mooncake scheduler sending thread failed to start on {thread.address}"
+            ) from thread.error
+        if not thread.is_alive():
             raise RuntimeError("Mooncake scheduler sending thread failed to start")
+        self._sending_thread = thread
 
     def update_state_after_alloc(
         self,
